@@ -9,6 +9,8 @@ from botocore.exceptions import ClientError
 from sqlalchemy.orm import Session
 
 from core.workflow.node_execution_process_data import WORKFLOW_TOOL_ROOT_APP_ID_KEY
+from extensions.storage import huawei_obs_storage
+from extensions.storage.clickzetta_volume import clickzetta_volume_storage
 from extensions.storage.clickzetta_volume.clickzetta_volume_storage import (
     ClickZettaVolumeConfig,
     ClickZettaVolumeStorage,
@@ -287,13 +289,15 @@ def test_obs_delete_failure_preserves_retry_references(
     sqlite_session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     file_id, offload_id = _offload(sqlite_session, "app-1", "owned.json")
-    backend = HuaweiObsStorage.__new__(HuaweiObsStorage)
-    backend.bucket_name = "bucket"
-    backend.client = MagicMock()
-    backend.client.deleteObject.return_value = SimpleNamespace(status=403, errorCode="AccessDenied")
+    obs_client = MagicMock()
+    obs_client.deleteObject.return_value = SimpleNamespace(status=403, errorCode="AccessDenied")
+    monkeypatch.setattr(huawei_obs_storage.dify_config, "HUAWEI_OBS_BUCKET_NAME", "bucket")
+    monkeypatch.setattr(huawei_obs_storage, "ObsClient", MagicMock(return_value=obs_client))
+    backend = HuaweiObsStorage()
     monkeypatch.setattr(cleanup, "storage", backend)
     with pytest.raises(RuntimeError, match="403"):
         cleanup.cleanup_app_storage("tenant-1", "app-1")
+    obs_client.deleteObject.assert_called_once_with(bucketName="bucket", objectKey="owned.json")
     sqlite_session.expire_all()
     assert sqlite_session.get(UploadFile, file_id) is not None
     assert sqlite_session.get(WorkflowNodeExecutionOffload, offload_id) is not None
@@ -304,12 +308,24 @@ def test_clickzetta_failed_existence_check_preserves_retry_references(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     file_id, offload_id = _offload(sqlite_session, "app-1", "owned.json")
-    backend = ClickZettaVolumeStorage.__new__(ClickZettaVolumeStorage)
-    monkeypatch.setattr(backend, "_config", SimpleNamespace(volume_type="user", dify_prefix="dify"), raising=False)
-    monkeypatch.setattr(backend, "_execute_sql", MagicMock(side_effect=RuntimeError("backend unavailable")))
+    cursor = MagicMock()
+    cursor.execute.side_effect = RuntimeError("backend unavailable")
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    monkeypatch.setattr(clickzetta_volume_storage.clickzetta, "connect", MagicMock(return_value=connection))
+    config = ClickZettaVolumeConfig(
+        username="test-user",
+        password="test-password",
+        instance="test-instance",
+        volume_type="user",
+        dify_prefix="dify",
+        permission_check=False,
+    )
+    backend = ClickZettaVolumeStorage(config)
     monkeypatch.setattr(cleanup, "storage", backend)
     with pytest.raises(RuntimeError, match="backend unavailable"):
         cleanup.cleanup_app_storage("tenant-1", "app-1")
+    cursor.execute.assert_called_once_with("LIST USER VOLUME REGEXP = '^dify/owned.json$'")
     sqlite_session.expire_all()
     assert sqlite_session.get(UploadFile, file_id) is not None
     assert sqlite_session.get(WorkflowNodeExecutionOffload, offload_id) is not None
